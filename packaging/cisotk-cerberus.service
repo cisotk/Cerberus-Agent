@@ -1,0 +1,47 @@
+[Unit]
+Description=CISOTK Cerberus agent (hides ports, opens them for who signs)
+Documentation=https://github.com/cisotk/Cerberus-Agent
+After=network-online.target nftables.service cisotk-cerberus-boot.service
+Wants=network-online.target cisotk-cerberus-boot.service
+
+[Service]
+ExecStart=/usr/local/bin/cerberus-agent run
+Restart=always
+RestartSec=20
+# Behind a proxy: Environment=HTTPS_PROXY=http://proxy.example.com:3128
+
+User=cisotk-cerberus
+Group=cisotk-cerberus
+StateDirectory=cisotk-cerberus
+StateDirectoryMode=0700
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+UMask=0077
+
+# The only extra right: to change the firewall. It is what the agent is for.
+CapabilityBoundingSet=CAP_NET_ADMIN
+AmbientCapabilities=CAP_NET_ADMIN
+NoNewPrivileges=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+
+Nice=5
+MemoryMax=128M
+TasksMax=32
+
+[Install]
+WantedBy=multi-user.target
