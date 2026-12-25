@@ -19,7 +19,7 @@ type Config struct {
 	Key      string   // the key that lets this machine join, only used once
 	Site     string   // the address people sign in to: signatures are tied to it
 	Trust    []string // fingerprints of the security keys that may give orders
-	Never    []uint16 // ports the agent must never hide
+	Never    []Port   // ports that must stay open to everybody
 	Max      int      // the longest a port may be opened, in minutes
 	Fallback int      // hours without CISOTK before the ports show again, 0 for never
 }
@@ -69,11 +69,11 @@ func readConfig(path string) (Config, error) {
 			}
 		case k == "never":
 			for _, w := range words {
-				p, err := strconv.ParseUint(w, 10, 16)
-				if err != nil || p == 0 {
-					return c, bad("never needs port numbers")
+				p, err := ReadPort(w)
+				if err != nil {
+					return c, bad("never needs ports, like 443 or 51820/udp")
 				}
-				c.Never = append(c.Never, uint16(p))
+				c.Never = append(c.Never, p)
 			}
 		case k == "max_minutes":
 			if err := number(&c.Max, MaxMinutes); err != nil {

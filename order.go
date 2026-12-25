@@ -14,16 +14,55 @@ import (
 	"io"
 	"net/netip"
 	"slices"
+	"strconv"
+	"strings"
 	"time"
 )
 
 const (
-	orderVersion = 1
+	orderVersion = 2
 	OrderLife    = 5 * time.Minute // between the signature and the server
-	MaxPorts     = 64
+	MaxPorts     = 128
 	MaxKeep      = 64
 	MaxMinutes   = 12 * 60
 )
+
+// Port is a port and its protocol, written "443/tcp".
+type Port struct {
+	N   uint16
+	UDP bool
+}
+
+func (p Port) String() string {
+	if p.UDP {
+		return strconv.Itoa(int(p.N)) + "/udp"
+	}
+	return strconv.Itoa(int(p.N)) + "/tcp"
+}
+
+// ReadPort reads "443/tcp", and "443" as the same thing.
+func ReadPort(s string) (Port, error) {
+	n, kind, ok := strings.Cut(s, "/")
+	x, err := strconv.ParseUint(n, 10, 16)
+	if err != nil || x == 0 || strconv.FormatUint(x, 10) != n || ok && kind != "tcp" && kind != "udp" {
+		return Port{}, fmt.Errorf("%.20q isn't a port", s)
+	}
+	return Port{uint16(x), kind == "udp"}, nil
+}
+
+func (p Port) MarshalText() ([]byte, error) { return []byte(p.String()), nil }
+func (p *Port) UnmarshalText(b []byte) (err error) {
+	*p, err = ReadPort(string(b))
+	return err
+}
+
+// Compare sorts by number, then tcp before udp.
+func (p Port) Compare(q Port) int {
+	if c := int(p.N) - int(q.N); c != 0 {
+		return c
+	}
+	return strings.Compare(p.String(), q.String())
+}
 
 // Order is what an administrator signs.
 type Order struct {
@@ -32,15 +71,20 @@ type Order struct {
 	Machine string `json:"machine"` // the only server that obeys it
 	At      int64  `json:"at"`      // when it was written, in seconds
 	By      string `json:"by"`      // for the logs
-	Do      string `json:"do"`      // doors, open, trust, untrust
+	Do      string `json:"do"`      // state, open, trust, untrust
 
-	// doors: every port to hide, all of them each time. open: ports to open.
-	Ports []uint16 `json:"ports,omitempty"`
-	// doors: addresses that always see the hidden ports.
+	// state: how the server should look. What isn't listed is closed.
+	Auto bool   `json:"auto,omitempty"` // the agent keeps it so by itself
+	Open []Port `json:"open,omitempty"` // for everybody
+	Team []Port `json:"team,omitempty"` // for the people who are let in
+	// state: addresses that always reach the team's ports.
 	Keep []string `json:"keep,omitempty"`
-	// doors: private networks still see the hidden ports.
+	// state: private networks reach the team's ports.
 	Inside bool `json:"inside,omitempty"`
-	// doors and open: the addresses to let in, for how long.
+
+	// open: the team's ports to open for somebody.
+	Ports []Port `json:"ports,omitempty"`
+	// state and open: the addresses to let in, for how long.
 	From    []string `json:"from,omitempty"`
 	Minutes int      `json:"minutes,omitempty"`
 
@@ -77,18 +121,18 @@ func (o *Order) Check() error {
 	if len(o.By) > 200 || len(o.Name) > 100 {
 		return errors.New("a name is too long")
 	}
-	if len(o.Ports) > MaxPorts {
-		return fmt.Errorf("no more than %d ports", MaxPorts)
-	}
 	if len(o.Keep) > MaxKeep {
 		return fmt.Errorf("no more than %d addresses", MaxKeep)
 	}
-	seen := map[uint16]bool{}
-	for _, p := range o.Ports {
-		if p == 0 || seen[p] {
+	seen := map[Port]bool{}
+	for _, p := range slices.Concat(o.Open, o.Team, o.Ports) {
+		if p.N == 0 || seen[p] {
 			return errors.New("a port is wrong or written twice")
 		}
 		seen[p] = true
+	}
+	if len(seen) > MaxPorts {
+		return fmt.Errorf("no more than %d ports", MaxPorts)
 	}
 	if _, err := o.Keeps(); err != nil {
 		return err
@@ -101,22 +145,24 @@ func (o *Order) Check() error {
 		return fmt.Errorf("a port opens for 1 to %d minutes", MaxMinutes)
 	}
 	key := o.Key != "" || o.Name != ""
-	doors := len(o.Ports) > 0 || len(o.Keep) > 0 || o.Inside || len(o.From) > 0
+	state := o.Auto || o.Inside || len(o.Open)+len(o.Team)+len(o.Keep) > 0
+	open := len(o.Ports)+len(from) > 0
+	mixed := errors.New("the order mixes two things")
 	switch o.Do {
-	case "doors":
-		if key {
-			return errors.New("the order mixes two things")
+	case "state":
+		if key || len(o.Ports) > 0 || len(from) > 0 && !o.Auto {
+			return mixed
 		}
 	case "open":
-		if key || len(o.Keep) > 0 || o.Inside {
-			return errors.New("the order mixes two things")
+		if key || state {
+			return mixed
 		}
 		if len(o.Ports) == 0 || len(from) == 0 {
 			return errors.New("say which port to open, and to which address")
 		}
 	case "trust", "untrust":
-		if doors {
-			return errors.New("the order mixes two things")
+		if state || open {
+			return mixed
 		}
 		if !isHex(o.Key, 64) {
 			return errors.New("that isn't the fingerprint of a security key")

@@ -1,9 +1,9 @@
-# Hides the ports again at start-up, before the network is up.
+# Closes the ports again at start-up, before the network is up.
 [Unit]
 Description=CISOTK Cerberus rules at start-up
 DefaultDependencies=no
 RequiresMountsFor=/var/lib/cisotk-cerberus /etc/cisotk-cerberus
-After=local-fs.target nftables.service
+After=local-fs.target nftables.service cisotk-cerberus-rules.service
 Before=network-pre.target
 Wants=network-pre.target
 

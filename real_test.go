@@ -104,7 +104,8 @@ func TestReal(t *testing.T) {
 		}
 		return
 	}
-	for _, p := range []string{"22", "80", "5432"} {
+	serve := func(p string) net.Listener {
+		t.Helper()
 		l, err := net.Listen("tcp", ":"+p)
 		if err != nil {
 			t.Fatal(err)
@@ -128,6 +129,10 @@ func TestReal(t *testing.T) {
 				}()
 			}
 		}()
+		return l
+	}
+	for _, p := range []string{"22", "80", "5432"} {
+		serve(p)
 	}
 	// The server's own rule, that the agent must never touch or weaken.
 	sh(t, `nft 'add table inet own; add chain inet own in { type filter hook input priority 0; policy accept; }; add rule inet own in ip saddr 203.0.113.9 tcp dport 22 drop'`)
@@ -154,10 +159,11 @@ func TestReal(t *testing.T) {
 		}
 		return idOf(raw)
 	}
+	g.Tick(time.Now())
 	is("203.0.113.7", 22, "in")
 	is("203.0.113.8", 22, "in")
 
-	// Somebody already at work when the port is hidden stays.
+	// Somebody already at work when the port closes stays.
 	long := exec.Command("ip", "netns", "exec", "cerout", "env", "CERBERUS_DIAL=LONG 203.0.113.8 203.0.113.1:22", os.Args[0], "-test.run=TestDialHelper")
 	ask, _ := long.StdinPipe()
 	say, _ := long.StdoutPipe()
@@ -179,18 +185,20 @@ func TestReal(t *testing.T) {
 		t.Fatal("the long connection didn't start")
 	}
 
-	id := do(Order{Do: "doors", Ports: []uint16{22, 5432}, Inside: true, From: []string{"203.0.113.7"}, Minutes: 60})
-	is("203.0.113.7", 22, "in")            // who asked
-	is("203.0.113.8", 22, "nothing there") // a stranger
-	is("203.0.113.8", 5432, "nothing there")
-	is("203.0.113.8", 80, "in")            // the website goes on
-	is("10.9.9.9", 22, "in")               // the private network
-	is("203.0.113.9", 22, "nothing there") // the server's own rule
+	state := Order{Do: "state", Auto: true, Open: tcp(80), Team: tcp(22), Inside: true, From: []string{"203.0.113.7"}, Minutes: 60}
+	id := do(state)
+	is("203.0.113.7", 22, "in")              // who asked
+	is("203.0.113.8", 22, "nothing there")   // a stranger
+	is("203.0.113.8", 80, "in")              // the website goes on
+	is("10.9.9.9", 22, "in")                 // the private network, on the team's port
+	is("10.9.9.9", 5432, "nothing there")    // closed is closed
+	is("203.0.113.7", 5432, "nothing there") // for everybody
+	is("203.0.113.9", 22, "nothing there")   // the server's own rule
 	_, _ = ask.Write([]byte("x"))
 	if !alive() {
-		t.Error("hiding a port cut somebody at work")
+		t.Error("closing a port cut somebody at work")
 	}
-	c, err := net.DialTimeout("tcp", "127.0.0.1:22", time.Second)
+	c, err := net.DialTimeout("tcp", "127.0.0.1:5432", time.Second)
 	if err != nil {
 		t.Error("the server can't reach itself:", err)
 	} else {
@@ -199,13 +207,56 @@ func TestReal(t *testing.T) {
 	if err := g.Confirm(id, time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	is("203.0.113.8", 22, "nothing there")
 	if !fw.Intact() {
 		t.Error("the agent doesn't recognise its own rules")
 	}
 
+	// A port nobody asked for opens: it was never reachable.
+	l := serve("8443")
+	is("203.0.113.7", 8443, "nothing there")
+	is("10.9.9.9", 8443, "nothing there")
+	g.Tick(time.Now())
+	if r := g.Report(); r.Listening[len(r.Listening)-1].Port.N != 8443 {
+		t.Errorf("not seen: %+v", r.Listening)
+	}
+	l.Close()
+
+	// The server still goes out, over TCP and UDP.
+	out := exec.Command("ip", "netns", "exec", "cerout", "python3", "-c", "import socket as s\nu=s.socket(s.AF_INET,s.SOCK_DGRAM);u.bind(('203.0.113.7',5353));u.settimeout(5)\nd,a=u.recvfrom(9);u.sendto(b'pong',a)")
+	if out.Start() == nil {
+		time.Sleep(300 * time.Millisecond)
+		u, _ := net.Dial("udp", "203.0.113.7:5353")
+		_, _ = u.Write([]byte("ping"))
+		_ = u.SetDeadline(time.Now().Add(2 * time.Second))
+		b := make([]byte, 9)
+		if n, err := u.Read(b); err != nil || string(b[:n]) != "pong" {
+			t.Errorf("no answer over UDP: %v", err)
+		}
+		_ = out.Wait()
+	}
+	// UDP is closed too, unless it is wanted.
+	heard := func() bool {
+		u, err := net.ListenPacket("udp", ":514")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer u.Close()
+		sh(t, `ip netns exec cerout python3 -c "import socket as s;u=s.socket(s.AF_INET,s.SOCK_DGRAM);u.bind(('203.0.113.8',0));u.sendto(b'x',('203.0.113.1',514))"`)
+		_ = u.SetReadDeadline(time.Now().Add(700 * time.Millisecond))
+		_, _, err = u.ReadFrom(make([]byte, 9))
+		return err == nil
+	}
+	if heard() {
+		t.Error("a UDP port that isn't wanted is reachable")
+	}
+	state.Open, state.From, state.Minutes = []Port{{N: 80}, {514, true}}, nil, 0
+	do(state)
+	if !heard() {
+		t.Error("a UDP port that is wanted isn't reachable")
+	}
+
 	// Closing early cuts at once, a connection in progress too.
-	other := do(Order{Do: "open", Ports: []uint16{22}, From: []string{"203.0.113.8"}, Minutes: 5})
+	other := do(Order{Do: "open", Ports: tcp(22), From: []string{"203.0.113.8"}, Minutes: 5})
 	is("203.0.113.8", 22, "in")
 	is("203.0.113.8", 5432, "nothing there") // only the port that was asked
 	if err := g.Close(other, time.Now()); err != nil {
@@ -217,24 +268,46 @@ func TestReal(t *testing.T) {
 		t.Error("closing left the connection")
 	}
 	// The server's own firewall has the last word.
-	do(Order{Do: "open", Ports: []uint16{22}, From: []string{"203.0.113.9"}, Minutes: 5})
+	do(Order{Do: "open", Ports: tcp(22), From: []string{"203.0.113.9"}, Minutes: 5})
 	is("203.0.113.9", 22, "nothing there")
 
-	if k := fw.Knocks(); k[22] < 1 || k[5432] < 1 {
+	if k := fw.Knocks(); k[Port{N: 22}] < 1 || k[Port{N: 5432}] < 1 || k[Port{514, true}] < 1 {
 		t.Errorf("knocks: %v", k)
 	}
 
 	// Another tool empties the firewall: the rules come back.
 	sh(t, "nft delete table inet cerberus")
 	is("203.0.113.8", 22, "in")
-	g.Tick(time.Now())
+	g.Tick(time.Now().Add(6 * time.Second))
 	is("203.0.113.8", 22, "nothing there")
 	is("203.0.113.7", 22, "in")
 
+	// Automatic off: the same state stays, as plain rules.
+	state.Auto = false
+	do(state)
+	is("203.0.113.8", 22, "nothing there")
+	is("203.0.113.8", 5432, "nothing there")
+	is("203.0.113.8", 80, "in")
+	is("10.9.9.9", 22, "in")
+	g.Tick(time.Now().Add(12 * time.Second))
+	if r := g.Report(); r.Code == "" || r.Code != r.Want.Hash() {
+		t.Errorf("the agent doesn't recognise the plain rules: %q, want %q", r.Code, r.Want.Hash())
+	}
+	// Automatic on again, and nobody confirms: the plain rules come back.
+	state.Auto, state.Open = true, tcp(80, 5432)
+	id = do(state)
+	is("203.0.113.8", 5432, "in")
+	if err := g.Undo(id, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	is("203.0.113.8", 5432, "nothing there")
+	if fw.Code() == "" {
+		t.Error("the plain rules didn't come back")
+	}
+
 	// The kernel closes and undoes by itself, with nobody running.
-	g.s.Openings = nil
 	now := time.Now()
-	soon := &Rules{Now: Doors{Ports: []uint16{22}}, Trial: &Doors{Ports: []uint16{22, 80}}, Until: now.Add(4 * time.Second), In: []Opening{{Ports: []uint16{22}, From: []netip.Addr{netip.MustParseAddr("203.0.113.7")}, Until: now.Add(4 * time.Second)}}}
+	soon := &Rules{Now: State{Auto: true, Open: tcp(80), Team: tcp(22)}, Trial: &State{Auto: true, Team: tcp(22)}, Until: now.Add(4 * time.Second), In: []Opening{{Ports: tcp(22), From: []netip.Addr{netip.MustParseAddr("203.0.113.7")}, Until: now.Add(4 * time.Second)}}}
 	if err := fw.Set(soon, now); err != nil {
 		t.Fatal(err)
 	}
@@ -247,7 +320,7 @@ func TestReal(t *testing.T) {
 
 	// IPv6 addresses load (this test has no IPv6 network).
 	soon.Now.Keep = []netip.Prefix{netip.MustParsePrefix("2001:db8::/32"), netip.MustParsePrefix("198.51.100.0/24")}
-	soon.In = append(soon.In, Opening{Ports: []uint16{22}, From: []netip.Addr{netip.MustParseAddr("2001:db8:1::7")}, Until: time.Now().Add(time.Hour)})
+	soon.In = append(soon.In, Opening{Ports: tcp(22), From: []netip.Addr{netip.MustParseAddr("2001:db8:1::7")}, Until: time.Now().Add(time.Hour)})
 	if err := fw.Set(soon, time.Now()); err != nil {
 		t.Error(err)
 	}
@@ -256,8 +329,9 @@ func TestReal(t *testing.T) {
 	if err := switchOff(g.dir); err != nil {
 		t.Fatal(err)
 	}
-	g.Tick(time.Now())
+	g.Tick(time.Now().Add(20 * time.Second))
 	is("203.0.113.8", 22, "in")
+	is("203.0.113.8", 5432, "in")
 	if s := sh(t, "nft list ruleset"); strings.Contains(s, "cerberus") || !strings.Contains(s, "table inet own") {
 		t.Errorf("the firewall isn't as it was: %s", s)
 	}

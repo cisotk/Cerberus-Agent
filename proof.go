@@ -32,7 +32,7 @@ type Proof struct {
 
 // Challenge is what the security key signs: the exact text of the order.
 func Challenge(order []byte) string {
-	h := sha256.Sum256(append([]byte("cisotk-cerberus-order-1\n"), order...))
+	h := sha256.Sum256(append([]byte("cisotk-cerberus-order-2\n"), order...))
 	return base64.RawURLEncoding.EncodeToString(h[:])
 }
 

@@ -1,8 +1,7 @@
 package main
 
-// Reads which ports are open and who is connected, from /proc/net/tcp. This is
-// practice mode: before anything is hidden, the team sees who would lose
-// access. Nothing is written to the firewall for it.
+// Reads which ports are open and who is connected, from /proc/net. Nothing is
+// written to the firewall for it.
 
 import (
 	"bufio"
@@ -12,6 +11,7 @@ import (
 	"io"
 	"net/netip"
 	"os"
+	"os/user"
 	"slices"
 	"strconv"
 	"strings"
@@ -21,6 +21,8 @@ import (
 type conn struct {
 	local, far netip.AddrPort
 	listen     bool
+	udp        bool
+	uid        string
 }
 
 func readAddr(s string) (netip.AddrPort, bool) {
@@ -37,36 +39,68 @@ func readAddr(s string) (netip.AddrPort, bool) {
 	return netip.AddrPortFrom(ip.Unmap(), uint16(port)), true
 }
 
-func readConns(r io.Reader) (out []conn) {
+// readConns reads a table of the kernel. With short, it stops after the
+// listening sockets, which the kernel writes first: cheap enough for each second.
+func readConns(r io.Reader, udp, short bool) (out []conn) {
 	s := bufio.NewScanner(r)
 	s.Scan() // the titles
 	for s.Scan() {
 		f := strings.Fields(s.Text())
-		if len(f) < 4 || f[3] != "01" && f[3] != "0A" {
+		if len(f) < 8 {
+			continue
+		}
+		// 0A listens, 01 is connected. For UDP, 07 waits for anybody.
+		listen, up := f[3] == "0A", f[3] == "01"
+		if udp {
+			listen, up = f[3] == "07", false
+		}
+		if short && !udp && !listen {
+			break
+		}
+		if !listen && !up {
 			continue
 		}
 		l, ok := readAddr(f[1])
 		far, ok2 := readAddr(f[2])
 		if ok && ok2 {
-			out = append(out, conn{l, far, f[3] == "0A"})
+			out = append(out, conn{l, far, listen, udp, f[7]})
 		}
 	}
 	return out
 }
 
-func readTCP() (out []conn) {
-	for _, p := range []string{"/proc/net/tcp", "/proc/net/tcp6"} {
-		if f, err := os.Open(p); err == nil {
-			out = append(out, readConns(f)...)
+func readNet(short bool) (out []conn) {
+	for _, p := range []string{"tcp", "tcp6", "udp", "udp6"} {
+		if f, err := os.Open("/proc/net/" + p); err == nil {
+			out = append(out, readConns(f, p[0] == 'u', short)...)
 			f.Close()
 		}
 	}
 	return out
 }
 
+// firstShort is where the ports begin that programs borrow for a moment to
+// make a connection. A UDP socket there isn't a service.
+func firstShort() uint16 {
+	b, _ := os.ReadFile("/proc/sys/net/ipv4/ip_local_port_range")
+	if f := strings.Fields(string(b)); len(f) == 2 {
+		if n, err := strconv.ParseUint(f[0], 10, 16); err == nil && n > 0 {
+			return uint16(n)
+		}
+	}
+	return 32768
+}
+
+// Listener is a port that a program opened to the network.
+type Listener struct {
+	Port Port      `json:"port"`
+	User string    `json:"user"` // whose program it is
+	At   time.Time `json:"at"`   // seen since
+}
+
 // Stay is somebody who stayed connected to a port.
 type Stay struct {
-	Port  uint16     `json:"port"`
+	Port  Port       `json:"port"`
 	From  netip.Addr `json:"from"`
 	First time.Time  `json:"first"`
 	Last  time.Time  `json:"last"`
@@ -80,18 +114,20 @@ const (
 )
 
 type visit struct {
-	Port uint16
+	Port Port
 	From netip.Addr
 }
 
 type watcher struct {
-	ports []uint16
+	ports map[Port]*Listener
 	since map[visit]time.Time // connected now, and since when
 	stays map[visit]*Stay
+	short uint16
+	names map[string]string
 }
 
 func newWatcher(old []Stay) *watcher {
-	w := &watcher{since: map[visit]time.Time{}, stays: map[visit]*Stay{}}
+	w := &watcher{ports: map[Port]*Listener{}, since: map[visit]time.Time{}, stays: map[visit]*Stay{}, short: firstShort(), names: map[string]string{}}
 	for _, s := range old {
 		s.Now = false
 		w.stays[visit{s.Port, s.From}] = &s
@@ -99,23 +135,61 @@ func newWatcher(old []Stay) *watcher {
 	return w
 }
 
-// see takes one look at the connections.
-func (w *watcher) see(l []conn, now time.Time) {
-	open := map[uint16]bool{}
+func (w *watcher) name(uid string) string {
+	if n, ok := w.names[uid]; ok {
+		return n
+	}
+	n := uid
+	if u, err := user.LookupId(uid); err == nil {
+		n = u.Username
+	}
+	if len(w.names) < 1000 {
+		w.names[uid] = n
+	}
+	return n
+}
+
+// listening notes which ports are open, and says which are new and gone.
+func (w *watcher) listening(l []conn, now time.Time) (came, left []Listener) {
+	here := map[Port]bool{}
 	for _, c := range l {
-		if c.listen && !c.local.Addr().IsLoopback() {
-			open[c.local.Port()] = true
+		p := Port{c.local.Port(), c.udp}
+		if !c.listen || c.local.Addr().IsLoopback() || c.udp && (p.N >= w.short || p.N == 68 || p.N == 546) || here[p] {
+			continue
+		}
+		here[p] = true
+		if w.ports[p] == nil {
+			w.ports[p] = &Listener{p, w.name(c.uid), now}
+			came = append(came, *w.ports[p])
 		}
 	}
-	w.ports = w.ports[:0]
-	for p := range open {
-		w.ports = append(w.ports, p)
+	for p, x := range w.ports {
+		if !here[p] {
+			left = append(left, *x)
+			delete(w.ports, p)
+		}
 	}
-	slices.Sort(w.ports)
+	by := func(a, b Listener) int { return a.Port.Compare(b.Port) }
+	slices.SortFunc(came, by)
+	slices.SortFunc(left, by)
+	return came, left
+}
+
+func (w *watcher) open() []Listener {
+	out := []Listener{}
+	for _, l := range w.ports {
+		out = append(out, *l)
+	}
+	slices.SortFunc(out, func(a, b Listener) int { return a.Port.Compare(b.Port) })
+	return out
+}
+
+// visitors takes one look at who is connected.
+func (w *watcher) visitors(l []conn, now time.Time) {
 	here := map[visit]bool{}
 	for _, c := range l {
 		// visitors of a public website are nobody's business
-		if p := c.local.Port(); !c.listen && open[p] && p != 80 && p != 443 && !c.far.Addr().IsLoopback() && c.far.Addr() != c.local.Addr() {
+		if p := (Port{N: c.local.Port()}); !c.listen && !c.udp && w.ports[p] != nil && p.N != 80 && p.N != 443 && !c.far.Addr().IsLoopback() && c.far.Addr() != c.local.Addr() {
 			here[visit{p, c.far.Addr()}] = true
 		}
 	}
@@ -158,7 +232,7 @@ func (w *watcher) list() []Stay {
 		out = append(out, *s)
 	}
 	slices.SortFunc(out, func(a, b Stay) int {
-		return cmp.Or(b.Last.Compare(a.Last), cmp.Compare(a.Port, b.Port), a.From.Compare(b.From))
+		return cmp.Or(b.Last.Compare(a.Last), a.Port.Compare(b.Port), a.From.Compare(b.From))
 	})
 	return out
 }

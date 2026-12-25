@@ -4,11 +4,11 @@
 #   sudo ./packaging/install.sh --api https://... --site https://... --key cer_... --trust FINGERPRINT
 #   sudo ./packaging/install.sh --remove
 #
-# --never 80,443          ports the agent must never hide
+# --never 443,51820/udp   ports that must stay open to everybody
 # --max-minutes 480       the longest a port may be opened
 # --fallback-hours 24     show every port again after 24 hours without CISOTK
 #
-# It hides nothing by itself. It puts one program in /usr/local/bin, one file in
+# It closes nothing by itself. It puts one program in /usr/local/bin, one file in
 # /etc/cisotk-cerberus and two systemd services. It creates the user
 # "cisotk-cerberus", which can't log in.
 set -eu
@@ -51,7 +51,7 @@ if [ -n "$REMOVE" ]; then
   rm -rf "$BIN" "$UNITS/cisotk-cerberus.service" "$UNITS/cisotk-cerberus-boot.service" /etc/cisotk-cerberus "$STATE"
   systemctl daemon-reload
   if id cisotk-cerberus >/dev/null 2>&1; then userdel cisotk-cerberus; fi
-  echo "The agent is gone, and every port it hid shows again."
+  echo "The agent is gone, and every port it closed shows again."
   exit 0
 fi
 
@@ -110,7 +110,7 @@ systemctl daemon-reload
 systemctl enable cisotk-cerberus cisotk-cerberus-boot >/dev/null 2>&1
 systemctl restart cisotk-cerberus
 
-echo "Installed. Nothing is hidden yet: the server appears on the Cerberus page within a minute."
+echo "Installed. Nothing is closed yet: the server appears on the Cerberus page within a minute."
 echo
 echo "Write this down. If you ever lose access, it shows every port again, without CISOTK:"
 echo "    sudo cerberus-agent off"

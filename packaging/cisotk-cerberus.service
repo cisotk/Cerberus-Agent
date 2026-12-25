@@ -1,5 +1,5 @@
 [Unit]
-Description=CISOTK Cerberus agent (hides ports, opens them for who signs)
+Description=CISOTK Cerberus agent (keeps the ports of this server as signed)
 Documentation=https://github.com/cisotk/Cerberus-Agent
 After=network-online.target nftables.service cisotk-cerberus-boot.service
 Wants=network-online.target cisotk-cerberus-boot.service

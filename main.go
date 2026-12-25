@@ -1,5 +1,5 @@
-// Command cerberus-agent hides ports of a Linux server from the internet, and
-// opens one for one address, for a while, when an administrator signs for it.
+// Command cerberus-agent keeps a Linux server the way its administrators signed
+// for: some ports open to everybody, some for the team, every other one closed.
 //
 // It obeys nobody else: not CISOTK, and not somebody who broke into CISOTK.
 // Start with guard.go for what it does, firewall.go for the rules it writes,
@@ -23,11 +23,11 @@ import (
 
 var version = "dev" // set by the release build
 
-const usage = `cerberus-agent hides ports, and opens them for who signs.
+const usage = `cerberus-agent keeps the ports of this server the way you want them.
 
-  sudo cerberus-agent status        what is hidden, who may get in
+  sudo cerberus-agent status        how this server should look, who may get in
   sudo cerberus-agent off           EMERGENCY: show every port again, now
-  sudo cerberus-agent on            go back to hiding
+  sudo cerberus-agent on            go back to your desired state
   sudo cerberus-agent trust KEY     let one more security key give orders
   sudo cerberus-agent check         does CISOTK answer?
        cerberus-agent run           what the service runs
@@ -110,7 +110,7 @@ func start(conf, dir, what string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	go func() {
-		for sleepFor(ctx, 5*time.Second) {
+		for sleepFor(ctx, time.Second) {
 			g.Tick(time.Now())
 		}
 	}()
@@ -128,14 +128,16 @@ func start(conf, dir, what string) error {
 		wait = min(2*wait, 5*time.Minute)
 		tok, err = token(ctx, c, dir, id)
 	}
-	log.Printf("cerberus-agent %s, taking orders through %s", version, c.API)
-	if err := talk(ctx, newClient(c.API, tok), g); errors.Is(err, errRemoved) {
+	say("info", "cerberus-agent %s, taking orders through %s", version, c.API)
+	client := newClient(c.API, tok)
+	go tell(ctx, client, g)
+	if err := talk(ctx, client, g); errors.Is(err, errRemoved) {
 		log.Printf("%v: every port shows again", err)
 		return switchOff(dir)
 	} else if err != nil {
 		return err
 	}
-	return nil // stopping leaves the rules in place, and the kernel still closes what was opened
+	return nil // stopping leaves the rules in place: ports stay closed
 }
 
 func switchOff(dir string) error {
@@ -169,7 +171,7 @@ func switchOn(dir string) error {
 	if err := os.Remove(filepath.Join(dir, "off")); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	fmt.Println("On. The service hides the ports again within ten seconds.")
+	fmt.Println("On. The service puts your desired state back within ten seconds.")
 	return nil
 }
 
@@ -185,15 +187,22 @@ func status(conf, dir string) error {
 	if isOff(dir) {
 		fmt.Println("Switched OFF: every port shows. To go back: sudo cerberus-agent on")
 	}
-	fmt.Printf("Hidden ports:    %v\n", g.s.Doors.Ports)
-	fmt.Printf("Always let in:   %v\n", g.s.Doors.Keep)
-	fmt.Printf("Private network: %v\n", map[bool]string{true: "let in", false: "kept out like everybody"}[g.s.Doors.Inside])
+	w := g.s.Want
+	if !g.s.Chosen {
+		fmt.Println("Nobody has chosen yet how this server should look: the agent only watches.")
+	}
+	fmt.Printf("Automatic:       %v\n", map[bool]string{true: "on, this agent keeps it so", false: "off, this agent only watches"}[w.Auto])
+	fmt.Printf("Open to all:     %s\n", listed(w.Open))
+	fmt.Printf("Team only:       %s\n", listed(w.Team))
+	fmt.Printf("Every other:     closed\n")
+	fmt.Printf("Always let in:   %v\n", w.Keep)
+	fmt.Printf("Private network: %v\n", map[bool]string{true: "reaches the team's ports", false: "kept out like everybody"}[w.Inside])
 	if t := g.s.Trial; t != nil {
-		fmt.Printf("Being tried:     %v until %s, by %q\n", t.Doors.Ports, t.Until.Format(time.TimeOnly), t.By)
+		fmt.Printf("Being tried:     open %s, team %s, until %s, by %q\n", listed(t.State.Open), listed(t.State.Team), t.Until.Format(time.TimeOnly), t.By)
 	}
 	for _, o := range g.s.Openings {
 		if time.Now().Before(o.Until) {
-			fmt.Printf("Open now:        %v to %v until %s, by %q\n", o.Ports, o.From, o.Until.Format(time.TimeOnly), o.By)
+			fmt.Printf("Let in now:      %v to %v until %s, by %q\n", o.Ports, o.From, o.Until.Format(time.TimeOnly), o.By)
 		}
 	}
 	for k, name := range g.trusted() {
