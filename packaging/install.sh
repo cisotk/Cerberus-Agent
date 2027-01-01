@@ -56,7 +56,7 @@ if [ -n "$REMOVE" ]; then
 fi
 
 if [ ! -f "$CONF" ]; then
-  [ -n "$API" ] && [ -n "$SITE" ] && [ -n "$KEY" ] && [ -n "$TRUST" ] || die "copy the whole command from the Cerberus page in CISOTK"
+  if [ -z "$API" ] || [ -z "$SITE" ] || [ -z "$KEY" ] || [ -z "$TRUST" ]; then die "copy the whole command from the Cerberus page in CISOTK"; fi
 fi
 if [ ! -x /usr/sbin/nft ] && [ ! -x /sbin/nft ] && [ ! -x /usr/bin/nft ]; then
   die "nftables is missing. Install it first:  apt install nftables  (or)  dnf install nftables"
